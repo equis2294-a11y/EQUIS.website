@@ -1,0 +1,154 @@
+
+const { createClient } = require('@supabase/supabase-js');
+const { randomUUID } = require('crypto');
+
+module.exports = async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+
+  if (req.method !== 'POST') {
+    return res.status(405).json({
+      error: 'Method not allowed'
+    });
+  }
+
+  const {
+    SUPABASE_URL,
+    SUPABASE_SERVICE_ROLE_KEY,
+    RESEND_API_KEY,
+    OWNER_EMAIL,
+    RESEND_FROM
+  } = process.env;
+
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    return res.status(503).json({
+      error: 'Order system is not configured yet.'
+    });
+  }
+
+  const b = req.body || {};
+
+  if (b.website) {
+    return res.status(200).json({ ok: true });
+  }
+
+  const required = [
+    'customer_name',
+    'business_name',
+    'email',
+    'phone',
+    'delivery_area'
+  ];
+
+  for (const k of required) {
+    if (typeof b[k] !== 'string' || !b[k].trim()) {
+      return res.status(400).json({
+        error: 'Please complete all required fields.'
+      });
+    }
+
+    if (b[k].length > 200) {
+      return res.status(400).json({
+        error: 'One of the fields is too long.'
+      });
+    }
+  }
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(b.email)) {
+    return res.status(400).json({
+      error: 'Please enter a valid email address.'
+    });
+  }
+
+  if (
+    typeof b.request_text === 'string' &&
+    b.request_text.length > 1500
+  ) {
+    return res.status(400).json({
+      error: 'Message is too long.'
+    });
+  }
+
+  const supabase = createClient(
+    SUPABASE_URL,
+    SUPABASE_SERVICE_ROLE_KEY,
+    { auth: { persistSession: false } }
+  );
+
+  const order_number =
+    'EQ-' +
+    randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase();
+
+  const record = {
+    order_number,
+    customer_name: b.customer_name.trim(),
+    business_name: b.business_name.trim(),
+    email: b.email.trim().toLowerCase(),
+    phone: b.phone.trim(),
+    delivery_area: b.delivery_area.trim(),
+    request_type:
+      b.request_type === 'Order request' ? 'order' : 'enquiry',
+    event_date: b.event_date || null,
+    request_text: (b.request_text || '').trim(),
+    design: b.design || {},
+    status: 'pending'
+  };
+
+  const { error } = await supabase
+    .from('orders')
+    .insert(record);
+
+  if (error) {
+    console.error('Order insert failed', error.message);
+    return res.status(500).json({
+      error: 'We could not save your enquiry.'
+    });
+  }
+
+  let emailSent = false;
+
+  if (RESEND_API_KEY && OWNER_EMAIL && RESEND_FROM) {
+    try {
+      const emailText = `
+New EQUIS ${record.request_type}
+Reference: ${order_number}
+Customer: ${record.customer_name}
+Business: ${record.business_name}
+Email: ${record.email}
+Phone: ${record.phone}
+Delivery area: ${record.delivery_area}
+Event date: ${record.event_date || 'Not supplied'}
+Request: ${record.request_text}
+Design: ${JSON.stringify(record.design, null, 2)}
+      `;
+
+      const mail = await fetch(
+        'https://api.resend.com/emails',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${RESEND_API_KEY}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            from: RESEND_FROM,
+            to: [OWNER_EMAIL],
+            subject: `New EQUIS request ${order_number}`,
+            text: emailText
+          })
+        }
+      );
+
+      emailSent = mail.ok;
+    } catch (e) {
+      console.error('Email notification failed', e.message);
+    }
+  }
+
+  return res.status(201).json({
+    ok: true,
+    order_number,
+    email_notification: emailSent
+      ? 'sent'
+      : 'not_configured'
+  });
+};
